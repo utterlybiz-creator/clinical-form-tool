@@ -1,4 +1,11 @@
 import {
+  PDFArray,
+  PDFNull,
+  PDFContext,
+  PDFDict,
+  PDFRef,
+  PDFStream,
+  PDFWriter,
   PDFButton,
   PDFCheckBox,
   PDFDocument,
@@ -193,6 +200,51 @@ function setFieldValue(field, value) {
   throw new Error("Unsupported PDF field type.");
 }
 
+
+async function saveWithFreshObjectNumbers(pdfDocument) {
+  // Incremental PDFs may keep several generations of one object number.
+  // pdf-lib's classic xref writer cannot serialize those into one contiguous
+  // subsection. Copy the live document graph to fresh references first.
+  await pdfDocument.flush();
+  const source = pdfDocument.context;
+  const destination = PDFContext.create();
+  const references = new Map();
+  const objects = new Map();
+
+  const copy = (object) => {
+    if (object instanceof PDFRef) {
+      if (references.has(object)) return references.get(object);
+      const value = source.lookup(object);
+      if (!value) return PDFNull;
+      const reference = destination.nextRef();
+      references.set(object, reference);
+      destination.assign(reference, copy(value));
+      return reference;
+    }
+    if (objects.has(object)) return objects.get(object);
+    const cloned = object.clone(destination);
+    objects.set(object, cloned);
+    if (object instanceof PDFDict) {
+      for (const [key, value] of object.entries()) cloned.set(key, copy(value));
+    } else if (object instanceof PDFArray) {
+      for (let index = 0; index < object.size(); index += 1) {
+        cloned.set(index, copy(object.get(index)));
+      }
+    } else if (object instanceof PDFStream) {
+      for (const [key, value] of object.dict.entries()) {
+        cloned.dict.set(key, copy(value));
+      }
+    }
+    return cloned;
+  };
+
+  for (const key of ["Root", "Info", "ID"]) {
+    const value = source.trailerInfo[key];
+    if (value) destination.trailerInfo[key] = copy(value);
+  }
+  return PDFWriter.forContext(destination, 50).serializeToBuffer();
+}
+
 export async function fillPdfForm(pdfData, assignments, { flatten = false } = {}) {
   const pdfDocument = await PDFDocument.load(copyPdfBytes(pdfData), { ignoreEncryption: false });
   const form = pdfDocument.getForm();
@@ -227,7 +279,7 @@ export async function fillPdfForm(pdfData, assignments, { flatten = false } = {}
     throw new Error(`The PDF field appearances could not be generated: ${error.message}`);
   }
 
-  const pdfBytes = await pdfDocument.save({ useObjectStreams: false });
+  const pdfBytes = await saveWithFreshObjectNumbers(pdfDocument);
   return { pdfBytes, filledFields, issues, totalFields: fields.length };
 }
 
@@ -248,3 +300,4 @@ export function fileToBase64(file) {
     reader.readAsDataURL(file);
   });
 }
+
