@@ -140,3 +140,72 @@ test("inspectPdfForm rejects PDFs without fillable fields", async () => {
     /no fillable AcroForm fields/i,
   );
 });
+
+async function incrementCatalogGeneration(pdf) {
+  const document = await PDFDocument.load(pdf);
+  const root = document.context.trailerInfo.Root;
+  const text = Buffer.from(pdf).toString("latin1");
+  const previousXref = Number([...text.matchAll(/startxref\s+(\d+)/g)].at(-1)[1]);
+  const generation = root.generationNumber + 1;
+  const prefix = Buffer.from("\n" + root.objectNumber + " " + generation
+    + " obj\n" + document.catalog.toString() + "\nendobj\n");
+  const offset = pdf.length + 1;
+  const xrefOffset = pdf.length + prefix.length;
+  const suffix = Buffer.from(
+    "xref\n" + root.objectNumber + " 1\n"
+    + String(offset).padStart(10, "0") + " "
+    + String(generation).padStart(5, "0") + " n \n"
+    + "trailer\n<< /Size " + (document.context.largestObjectNumber + 1)
+    + " /Root " + root.objectNumber + " " + generation
+    + " R /Prev " + previousXref + " >>\nstartxref\n"
+    + xrefOffset + "\n%%EOF\n",
+  );
+  return new Uint8Array(Buffer.concat([Buffer.from(pdf), prefix, suffix]));
+}
+
+function assertClassicXrefOffsets(pdf) {
+  const text = Buffer.from(pdf).toString("latin1");
+  const offset = Number([...text.matchAll(/startxref\s+(\d+)/g)].at(-1)[1]);
+  const lines = text.slice(offset).split(/\r?\n/).filter((line) => line.trim());
+  assert.equal(lines.shift(), "xref");
+  const seen = new Set();
+  while (lines[0] !== "trailer") {
+    const [first, count] = lines.shift().trim().split(/\s+/).map(Number);
+    assert.ok(Number.isInteger(first) && Number.isInteger(count));
+    for (let index = 0; index < count; index += 1) {
+      const [position, generation, state] = lines.shift().trim().split(/\s+/);
+      if (state !== "n") continue;
+      const number = first + index;
+      assert.equal(seen.has(number), false, "duplicate xref object number");
+      seen.add(number);
+      assert.ok(
+        text.slice(Number(position)).startsWith(number + " " + Number(generation) + " obj"),
+        "xref offset must identify the matching object and generation",
+      );
+    }
+  }
+}
+
+for (const flatten of [false, true]) {
+  test("incrementally updated PDFs export valid xref offsets; flatten=" + flatten, async () => {
+    const pdf = await incrementCatalogGeneration(await createTestForm());
+    const input = await PDFDocument.load(pdf);
+    assert.equal(input.context.trailerInfo.Root.generationNumber, 1);
+    const completed = await fillPdfForm(pdf, [
+      { name: "patient.name", value: "Test Patient" },
+      { name: "patient.consent", value: true },
+    ], { flatten });
+    assertClassicXrefOffsets(completed.pdfBytes);
+    const output = await PDFDocument.load(completed.pdfBytes);
+    assert.equal(output.getPageCount(), 1);
+    assert.equal(output.getPages()[0].node.Parent().get(PDFName.of("Type")).toString(), "/Pages");
+    if (flatten) {
+      assert.equal(output.getForm().getFields().length, 0);
+    } else {
+      assert.equal(output.getForm().getFields().length, 6);
+      assert.equal(output.getForm().getTextField("patient.name").getText(), "Test Patient");
+      assert.equal(output.getForm().getCheckBox("patient.consent").isChecked(), true);
+    }
+  });
+}
+
